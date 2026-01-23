@@ -1,7 +1,36 @@
-use libc::{AF_INET, INADDR_ANY, SOCK_STREAM, accept, bind, close, listen, read, sockaddr, sockaddr_in, socket, write};
+use libc::{
+    accept, bind, close, listen, read, sockaddr, sockaddr_in, socket, write, AF_INET,
+    INADDR_ANY, SOCK_STREAM,
+};
+use matchit::Router;
+use std::fmt::Display;
 use std::mem;
+use std::str::from_utf8;
+
+#[derive(Debug)]
+struct HttpRequest<'a> {
+    method: &'a str,
+    path: &'a str,
+    headers_raw: &'a str,
+    body: &'a [u8],
+}
+
+#[derive(Debug)]
+struct Request { path: String }
+#[derive(Debug)]
+struct Response { body: String }
+
+type HandlerFn = fn(&Request) -> Response;
+
+enum StatusCode {
+    OK = 200,
+    PNF = 404,
+}
 
 fn main() {
+    let mut router: Router<HandlerFn> = Router::new();
+    router.insert("/helloworld", hello_world).expect("Failed to insert route");
+
     unsafe {
         // Creating the socket
         let server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -44,7 +73,7 @@ fn main() {
 
             let client_fd = accept(
                 server_fd,
-                &mut client_addr as *mut sockaddr_in as *mut libc::sockaddr,
+                &mut client_addr as *mut sockaddr_in as *mut sockaddr,
                 &mut client_len,
             );
 
@@ -55,12 +84,12 @@ fn main() {
 
             println!("Connection accepted {}", client_fd);
 
-            handle_client(client_fd);
+            handle_client(client_fd, &router);
         }
     }
 }
 
-unsafe fn handle_client(client_fd: i32) {
+unsafe fn handle_client(client_fd: i32, router: &Router<HandlerFn>) {
     unsafe {
         let mut buffer = [0u8; 1024];
 
@@ -71,14 +100,72 @@ unsafe fn handle_client(client_fd: i32) {
         );
 
         if bytes_read > 0 {
-            let request = String::from_utf8_lossy(&buffer[..bytes_read as usize]);
-            println!("Received: {}", request);
+            let request = parse_zero_copy(&buffer);
 
-            let response = "HTTP/1.1 200 OK\r\n\r\nHello World!";
+            if request.is_none() {
+                return;
+            }
 
-            write(client_fd, response.as_ptr() as *mut libc::c_void, response.len());
+            let request = request.unwrap();
+
+            let body = String::from_utf8_lossy(request.body);
+
+            println!("Received: {}, Path: {}", request.method, request.path);
+            println!("Body:: {}", body);
+
+            // Check for the route
+            let matched = router.at(request.path);
+
+            match matched {
+                Ok(path) => {
+                    println!("Route found");
+                    let req = Request { path: request.path.to_string() };
+                    let handler = path.value;
+
+                    let resp = handler(&req);
+                    respond(&resp.body, StatusCode::OK, client_fd);
+                }
+                Err(err) => {
+                    eprintln!("No route found for {}", err);
+                    respond("Not Found", StatusCode::PNF, client_fd);
+                }
+            }
         }
 
         close(client_fd);
     }
+}
+
+unsafe fn respond(response: &str, status_code: StatusCode, client_fd: i32) {
+    unsafe {
+        let response = format!("HTTP/1.1 {} OK\r\n\r\n{}", status_code as i32, response);
+
+        write(
+            client_fd,
+            response.as_ptr() as *mut libc::c_void,
+            response.len(),
+        );
+    }
+}
+
+fn parse_zero_copy(buffer: &[u8]) -> Option<HttpRequest> {
+    let str_buf = from_utf8(buffer).ok()?;
+
+    let (header, body) = str_buf.split_once("\r\n\r\n")?;
+    let (request_line, headers_rest) = header.split_once("\r\n")?;
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?;
+    let path = parts.next()?;
+
+    Some(HttpRequest {
+        method,
+        path,
+        headers_raw: headers_rest,
+        body: body.as_bytes(),
+    })
+}
+
+fn hello_world(request: &Request) -> Response {
+    Response { body: "Hello World this is new!".to_string() }
 }
