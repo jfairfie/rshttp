@@ -1,9 +1,8 @@
 use libc::{
-    accept, bind, close, listen, read, sockaddr, sockaddr_in, socket, write, AF_INET,
-    INADDR_ANY, SOCK_STREAM,
+    AF_INET, INADDR_ANY, SOCK_STREAM, accept, bind, close, listen, read, sockaddr, sockaddr_in,
+    socket, write,
 };
 use matchit::Router;
-use std::fmt::Display;
 use std::mem;
 use std::str::from_utf8;
 
@@ -16,20 +15,48 @@ struct HttpRequest<'a> {
 }
 
 #[derive(Debug)]
-struct Request { path: String }
+struct Request {
+    path: String,
+}
 #[derive(Debug)]
-struct Response { body: String }
+struct Response {
+    body: String,
+}
 
 type HandlerFn = fn(&Request) -> Response;
 
 enum StatusCode {
     OK = 200,
     PNF = 404,
+    MNA = 405,
+}
+
+struct RouteHandler {
+    get_router: Router<HandlerFn>,
+    post_router: Router<HandlerFn>,
+}
+
+impl RouteHandler {
+    fn new() -> Self {
+        Self {
+            get_router: Router::new(),
+            post_router: Router::new(),
+        }
+    }
 }
 
 fn main() {
-    let mut router: Router<HandlerFn> = Router::new();
-    router.insert("/helloworld", hello_world).expect("Failed to insert route");
+    let mut route_handler = RouteHandler::new();
+
+    route_handler
+        .get_router
+        .insert("/helloworld", hello_world)
+        .expect("Failed to insert route");
+
+    route_handler
+        .post_router
+        .insert("/postworld", post_world)
+        .expect("Failed to insert route");
 
     unsafe {
         // Creating the socket
@@ -84,12 +111,12 @@ fn main() {
 
             println!("Connection accepted {}", client_fd);
 
-            handle_client(client_fd, &router);
+            handle_client(client_fd, &route_handler);
         }
     }
 }
 
-unsafe fn handle_client(client_fd: i32, router: &Router<HandlerFn>) {
+unsafe fn handle_client(client_fd: i32, route_handler: &RouteHandler) {
     unsafe {
         let mut buffer = [0u8; 1024];
 
@@ -113,13 +140,24 @@ unsafe fn handle_client(client_fd: i32, router: &Router<HandlerFn>) {
             println!("Received: {}, Path: {}", request.method, request.path);
             println!("Body:: {}", body);
 
+            let matched;
+
             // Check for the route
-            let matched = router.at(request.path);
+            match request.method {
+                "GET" => matched = route_handler.get_router.at(request.path),
+                "POST" => matched = route_handler.post_router.at(request.path),
+                _ => {
+                    respond("Invalid Method", StatusCode::MNA, client_fd);
+                    return;
+                }
+            }
 
             match matched {
                 Ok(path) => {
                     println!("Route found");
-                    let req = Request { path: request.path.to_string() };
+                    let req = Request {
+                        path: request.path.to_string(),
+                    };
                     let handler = path.value;
 
                     let resp = handler(&req);
@@ -167,5 +205,13 @@ fn parse_zero_copy(buffer: &[u8]) -> Option<HttpRequest> {
 }
 
 fn hello_world(request: &Request) -> Response {
-    Response { body: "Hello World this is new!".to_string() }
+    Response {
+        body: "Hello World this is new!".to_string(),
+    }
+}
+
+fn post_world(request: &Request) -> Response {
+    Response {
+        body: "This is a post hello world".to_string(),
+    }
 }
